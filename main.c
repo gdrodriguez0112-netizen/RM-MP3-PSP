@@ -17,6 +17,7 @@ PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
 
 static char paths[MAXT][256];
 static int count = 0, sel = 0, playing = -1, paused = 0, vol = 0x6000;
+static char msg[96] = "";
 
 /* ---- salida limpia con el boton HOME ---- */
 static int exit_cb(int a, int b, void *c) { sceKernelExitGame(); return 0; }
@@ -73,27 +74,39 @@ static void stop(void) {
 }
 
 static int start(int i) {
+    int r;
     stop();
+    msg[0] = 0;
     fd = sceIoOpen(paths[i], PSP_O_RDONLY, 0777);
-    if (fd < 0) return -1;
+    if (fd < 0) { r = fd; fd = -1; snprintf(msg, sizeof(msg), "ERR abrir archivo: %08X", r); return -1; }
     int size = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    sceIoLseek32(fd, 0, PSP_SEEK_SET);
+    /* saltar etiqueta ID3v2 si existe */
+    int startpos = 0;
+    unsigned char hd[10];
+    if (sceIoRead(fd, hd, 10) == 10 && hd[0] == 'I' && hd[1] == 'D' && hd[2] == '3')
+        startpos = 10 + ((hd[6] << 21) | (hd[7] << 14) | (hd[8] << 7) | hd[9]);
     sceIoLseek32(fd, 0, PSP_SEEK_SET);
     SceMp3InitArg a;
     memset(&a, 0, sizeof(a));
-    a.mp3StreamStart = 0;
+    a.mp3StreamStart = startpos;
     a.mp3StreamEnd = size;
     a.mp3Buf = mp3Buf;
     a.mp3BufSize = sizeof(mp3Buf);
     a.pcmBuf = (SceUChar8 *)pcmBuf;
     a.pcmBufSize = sizeof(pcmBuf);
     h = sceMp3ReserveMp3Handle(&a);
-    if (h < 0) { stop(); return -1; }
-    if (fill() < 0 || sceMp3Init(h) < 0) { stop(); return -1; }
+    if (h < 0) { r = h; h = -1; stop(); snprintf(msg, sizeof(msg), "ERR reservar mp3: %08X", r); return -1; }
+    r = fill();
+    if (r < 0) { stop(); snprintf(msg, sizeof(msg), "ERR leer datos: %08X", r); return -1; }
+    r = sceMp3Init(h);
+    if (r < 0) { stop(); snprintf(msg, sizeof(msg), "ERR iniciar mp3: %08X", r); return -1; }
     rate = sceMp3GetSamplingRate(h);
     ch = sceAudioSRCChReserve(sceMp3GetMaxOutputSample(h), rate, 2);
-    if (ch < 0) { stop(); return -1; }
+    if (ch < 0) { r = ch; ch = -1; stop(); snprintf(msg, sizeof(msg), "ERR audio %dHz: %08X", rate, r); return -1; }
     playing = i;
     paused = 0;
+    snprintf(msg, sizeof(msg), "OK %d Hz", rate);
     return 0;
 }
 
@@ -113,6 +126,7 @@ static void pump(void) {
     short *pcm;
     int bytes = sceMp3Decode(h, &pcm);
     if (bytes > 0) sceAudioSRCOutputBlocking(vol, pcm);
+    else if (bytes < 0) { int e = bytes; stop(); snprintf(msg, sizeof(msg), "ERR decodificar: %08X", e); }
     else next(1); /* termino la pista: siguiente */
 }
 
@@ -134,15 +148,17 @@ static void draw(void) {
     printf("\n %s  %d:%02d   Vol %3d%%\n\n", playing < 0 ? "Detenido" : paused ? "Pausa   " : "Sonando ", sec / 60, sec % 60, vol * 100 / 0x8000);
     printf(" Arriba/Abajo: elegir   X: reproducir   O: pausa\n");
     printf(" L/R: anterior/siguiente   Izq/Der: volumen   HOME: salir\n");
+    printf("\n %-64.64s\n", msg);
     if (!count) printf("\n Pon tus .mp3 en la carpeta MUSIC del memory stick.\n");
 }
 
 int main(void) {
     setup_callbacks();
     pspDebugScreenInit();
-    sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
-    sceUtilityLoadModule(PSP_MODULE_AV_MP3);
-    sceMp3InitResource();
+    int m1 = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
+    int m2 = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
+    int m3 = sceMp3InitResource();
+    snprintf(msg, sizeof(msg), "modulos: %08X %08X %08X", m1, m2, m3);
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
     scan("ms0:/MUSIC");
