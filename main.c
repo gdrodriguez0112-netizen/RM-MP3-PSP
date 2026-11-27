@@ -56,7 +56,7 @@ static int h = -1, ch = -1, rate = 44100;
 
 static int fill(void) {
     unsigned char *dst;
-    int towrite, srcpos;
+    SceInt32 towrite, srcpos;
     if (sceMp3GetInfoToAddStreamData(h, &dst, &towrite, &srcpos) < 0) return -1;
     if (sceIoLseek32(fd, srcpos, PSP_SEEK_SET) < 0) return -1;
     int n = sceIoRead(fd, dst, towrite);
@@ -84,7 +84,7 @@ static int start(int i) {
     a.mp3StreamEnd = size;
     a.mp3Buf = mp3Buf;
     a.mp3BufSize = sizeof(mp3Buf);
-    a.pcmBuf = pcmBuf;
+    a.pcmBuf = (SceUChar8 *)pcmBuf;
     a.pcmBufSize = sizeof(pcmBuf);
     h = sceMp3ReserveMp3Handle(&a);
     if (h < 0) { stop(); return -1; }
