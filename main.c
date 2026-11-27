@@ -9,7 +9,6 @@
 PSP_MODULE_INFO("M17_VideoPlayer", 0, 1, 1);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 
-// Resolución nativa de la pantalla de PSP (y de la M17: 480x272)
 #define SCREEN_WIDTH 480
 #define SCREEN_HEIGHT 272
 
@@ -34,19 +33,16 @@ int SetupCallbacks(void) {
 int main(int argc, char *argv[]) {
     SetupCallbacks();
     
-    // Inicializar SDL para video
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
     SDL_Surface *screen = SDL_SetVideoMode(SCREEN_WIDTH, SCREEN_HEIGHT, 16, SDL_SWSURFACE);
     
-    // Inicializar FFmpeg
     av_register_all();
     AVFormatContext *pFormatCtx = NULL;
     
-    // Ruta del video en la tarjeta SD (dentro de la carpeta PSP del emulador)
     const char *filepath = "ms0:/VIDEO/video.mp4";
     
     if (avformat_open_input(&pFormatCtx, filepath, NULL, NULL) != 0) {
-        return -1; // Error al abrir el video
+        return -1; 
     }
     
     avformat_find_stream_info(pFormatCtx, NULL);
@@ -59,6 +55,8 @@ int main(int argc, char *argv[]) {
         }
     }
     
+    if (videoStream == -1) return -1;
+
     AVCodecContext *pCodecCtx = pFormatCtx->streams[videoStream]->codec;
     AVCodec *pCodec = avcodec_find_decoder(pCodecCtx->codec_id);
     avcodec_open2(pCodecCtx, pCodec, NULL);
@@ -76,13 +74,11 @@ int main(int argc, char *argv[]) {
     SceCtrlData pad;
     int paused = 0;
 
-    // Bucle principal de reproducción
     while (1) {
         sceCtrlReadBufferPositive(&pad, 1);
         
-        // Controles de la M17 mapeados a PSP
-        if (pad.Buttons & PSP_CTRL_START) break; // Salir con Start
-        if (pad.Buttons & PSP_CTRL_CROSS) {      // Pausar/Reanudar con X (Botón B en M17)
+        if (pad.Buttons & PSP_CTRL_START) break; 
+        if (pad.Buttons & PSP_CTRL_CROSS) {      
             paused = !paused;
             sceKernelDelayThread(200000);
         }
@@ -115,7 +111,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Limpieza de memoria
     av_free(pFrame);
     avcodec_close(pCodecCtx);
     avformat_close_input(&pFormatCtx);
