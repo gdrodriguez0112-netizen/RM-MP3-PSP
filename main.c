@@ -8,18 +8,27 @@
 #include <pspiofilemgr.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
 
 PSP_MODULE_INFO("Reproductor", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
 
-#define printf pspDebugScreenPrintf
 #define MAXT 256
+#define W 480
+#define H 272
+#define STRIDE 512
+#define RGB(r, g, b) (0xFF000000u | ((u32)(b) << 16) | ((u32)(g) << 8) | (u32)(r))
 
 static char paths[MAXT][256];
-static int count = 0, sel = 0, playing = -1, paused = 0, vol = 0x6000;
+static int count = 0;
+static volatile int sel = 0, playing = -1, paused = 0, vol = 0x6000, run = 1;
+static volatile int req = -1; /* pista pedida por la interfaz */
+static volatile int sec = 0, prog = 0;
+static volatile int lev[16];
 static char msg[96] = "";
 
-/* ---- salida limpia con el boton HOME ---- */
+/* ---------------- salida con HOME ---------------- */
 static int exit_cb(int a, int b, void *c) { sceKernelExitGame(); return 0; }
 static int cb_thread(SceSize a, void *p) {
     int id = sceKernelCreateCallback("exit", exit_cb, NULL);
@@ -32,7 +41,7 @@ static void setup_callbacks(void) {
     if (t >= 0) sceKernelStartThread(t, 0, 0);
 }
 
-/* ---- lista de MP3 ---- */
+/* ---------------- lista de MP3 ---------------- */
 static void scan(const char *dir) {
     SceUID d = sceIoDopen(dir);
     if (d < 0) return;
@@ -49,12 +58,13 @@ static void scan(const char *dir) {
     sceIoDclose(d);
 }
 
-/* ---- reproduccion MP3 (sceMp3) ---- */
+/* ---------------- audio MP3 (hilo propio) ---------------- */
 static unsigned char mp3Buf[16 * 1024] __attribute__((aligned(64)));
 static short pcmBuf[16 * (1152 / 2)] __attribute__((aligned(64)));
 static SceUID fd = -1;
 static int h = -1, rate = 44100;
-static int src_ok = 0, src_rate = 0, src_samples = 0; /* canal de audio reservado una sola vez */
+static int src_ok = 0, src_rate = 0, src_samples = 0; /* canal reservado una sola vez */
+static int fsize = 0, sp0 = 0, lastpos = 0;
 
 static int fill(void) {
     unsigned char *dst;
@@ -64,6 +74,7 @@ static int fill(void) {
     int n = sceIoRead(fd, dst, towrite);
     if (n <= 0) return n;
     if (sceMp3NotifyAddStreamData(h, n) < 0) return -1;
+    lastpos = srcpos + n;
     return n;
 }
 
@@ -71,6 +82,8 @@ static void stop(void) {
     if (h >= 0) { sceMp3ReleaseMp3Handle(h); h = -1; }
     if (fd >= 0) { sceIoClose(fd); fd = -1; }
     playing = -1;
+    sec = 0;
+    prog = 0;
 }
 
 static int start(int i) {
@@ -81,12 +94,12 @@ static int start(int i) {
     if (fd < 0) { r = fd; fd = -1; snprintf(msg, sizeof(msg), "ERR abrir archivo: %08X", r); return -1; }
     int size = sceIoLseek32(fd, 0, PSP_SEEK_END);
     sceIoLseek32(fd, 0, PSP_SEEK_SET);
-    /* saltar etiqueta ID3v2 si existe */
     int startpos = 0;
     unsigned char hd[10];
     if (sceIoRead(fd, hd, 10) == 10 && hd[0] == 'I' && hd[1] == 'D' && hd[2] == '3')
         startpos = 10 + ((hd[6] << 21) | (hd[7] << 14) | (hd[8] << 7) | hd[9]);
     sceIoLseek32(fd, 0, PSP_SEEK_SET);
+    fsize = size; sp0 = startpos; lastpos = startpos;
     SceMp3InitArg a;
     memset(&a, 0, sizeof(a));
     a.mp3StreamStart = startpos;
@@ -119,79 +132,234 @@ static int start(int i) {
     return 0;
 }
 
-static void next(int d) {
+static void next_track(void) {
     if (!count) return;
-    int i = (playing >= 0 ? playing : sel) + d;
-    if (i < 0) i = count - 1;
+    int i = (playing >= 0 ? playing : sel) + 1;
     if (i >= count) i = 0;
     sel = i;
     start(i);
 }
 
-/* una pasada de decodificacion; el audio bloqueante marca el ritmo */
+static void levels(short *pcm, int bytes) {
+    int fr = bytes / 4, per = fr / 16;
+    if (per < 1) return;
+    for (int k = 0; k < 16; k++) {
+        int sum = 0;
+        for (int j = 0; j < per; j++) sum += abs(pcm[(k * per + j) * 2]);
+        int l = sum / per / 60;
+        lev[k] = l > 100 ? 100 : l;
+    }
+}
+
 static void pump(void) {
     if (playing < 0 || paused) { sceKernelDelayThread(16000); return; }
     if (sceMp3CheckStreamDataNeeded(h) > 0) fill();
     short *pcm;
     int bytes = sceMp3Decode(h, &pcm);
-    if (bytes > 0) sceAudioSRCOutputBlocking(vol, pcm);
-    else if (bytes < 0) { int e = bytes; stop(); snprintf(msg, sizeof(msg), "ERR decodificar: %08X", e); }
-    else next(1); /* termino la pista: siguiente */
+    if (bytes > 0) {
+        levels(pcm, bytes);
+        sec = sceMp3GetSumDecodedSample(h) / rate;
+        if (fsize > sp0) {
+            int p = (int)((long long)(lastpos - sp0) * 1000 / (fsize - sp0));
+            prog = p < 0 ? 0 : (p > 1000 ? 1000 : p);
+        }
+        sceAudioSRCOutputBlocking(vol, pcm);
+    } else if (bytes < 0) {
+        int e = bytes;
+        stop();
+        snprintf(msg, sizeof(msg), "ERR decodificar: %08X", e);
+    } else next_track();
 }
 
-/* ---- pantalla ---- */
-static void draw(void) {
-    pspDebugScreenSetXY(0, 0);
-    printf(" REPRODUCTOR PSP - Musica MP3\n");
-    printf(" Carpeta: ms0:/MUSIC  (%d pistas)\n\n", count);
-    int top = sel - 8;
-    if (top < 0) top = 0;
-    for (int i = 0; i < 17; i++) {
-        int k = top + i;
-        if (k < count) {
-            const char *n = strrchr(paths[k], '/') + 1;
-            printf(" %c%c %-60.60s\n", k == sel ? '>' : ' ', k == playing ? '*' : ' ', n);
-        } else printf("%66s\n", "");
+static int audio_thread(SceSize args, void *argp) {
+    while (run) {
+        if (req >= 0) { int i = req; req = -1; start(i); }
+        pump();
     }
-    int sec = (playing >= 0) ? sceMp3GetSumDecodedSample(h) / rate : 0;
-    printf("\n %s  %d:%02d   Vol %3d%%\n\n", playing < 0 ? "Detenido" : paused ? "Pausa   " : "Sonando ", sec / 60, sec % 60, vol * 100 / 0x8000);
-    printf(" Arriba/Abajo: elegir   X: reproducir   O: pausa\n");
-    printf(" L/R: anterior/siguiente   Izq/Der: volumen   HOME: salir\n");
-    printf("\n %-64.64s\n", msg);
-    if (!count) printf("\n Pon tus .mp3 en la carpeta MUSIC del memory stick.\n");
+    return 0;
+}
+
+/* ---------------- dibujo ---------------- */
+static u32 back[STRIDE * H] __attribute__((aligned(64)));
+static u32 bgbuf[STRIDE * H] __attribute__((aligned(64)));
+
+static inline void px_blend(u32 *p, int r, int g, int b, int a) {
+    u32 d = *p;
+    int dr = d & 255, dg = (d >> 8) & 255, db = (d >> 16) & 255;
+    dr += ((r - dr) * a) >> 8;
+    dg += ((g - dg) * a) >> 8;
+    db += ((b - db) * a) >> 8;
+    *p = 0xFF000000u | ((u32)db << 16) | ((u32)dg << 8) | (u32)dr;
+}
+
+/* a: 0..256 (256 = solido) */
+static void rect(int x, int y, int w, int hh, int r, int g, int b, int a) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { hh += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + hh > H) hh = H - y;
+    if (w <= 0 || hh <= 0) return;
+    for (int j = 0; j < hh; j++) {
+        u32 *p = back + (y + j) * STRIDE + x;
+        for (int i = 0; i < w; i++) px_blend(p + i, r, g, b, a);
+    }
+}
+
+static void disc(int cx, int cy, int rad, int r, int g, int b, int a) {
+    for (int y = -rad; y <= rad; y++) {
+        int xs = (int)sqrtf((float)(rad * rad - y * y));
+        rect(cx - xs, cy + y, 2 * xs + 1, 1, r, g, b, a);
+    }
+}
+
+static void icon(int x, int y, int s) {
+    rect(x - 3, y - 3, s + 6, s + 6, 127, 214, 255, 40);
+    for (int j = 0; j < s; j++) {
+        int ins = (j < 3) ? 3 - j : (j >= s - 3 ? j - (s - 4) : 0);
+        int t = j * 256 / s;
+        rect(x + ins, y + j, s - 2 * ins, 1, 108 - 81 * t / 256, 195 - 100 * t / 256, 247 - 63 * t / 256, 256);
+    }
+    disc(x + 14, y + 28, 5, 255, 255, 255, 256);
+    disc(x + 28, y + 25, 5, 255, 255, 255, 256);
+    rect(x + 17, y + 10, 2, 19, 255, 255, 255, 256);
+    rect(x + 31, y + 7, 2, 19, 255, 255, 255, 256);
+    rect(x + 17, y + 8, 16, 4, 255, 255, 255, 256);
+}
+
+static void build_bg(void) {
+    for (int y = 0; y < H; y++) {
+        int r = 11 - 7 * y / 271, g = 61 - 45 * y / 271, b = 145 - 104 * y / 271;
+        for (int x = 0; x < STRIDE; x++) bgbuf[y * STRIDE + x] = RGB(r, g, b);
+    }
+}
+
+static void waves(float t) {
+    static int top[W];
+    for (int j = 0; j < 4; j++) {
+        int cr = 90 + j * 20, cg = 180 + j * 10, ca = (int)((0.10f + 0.03f * j) * 256);
+        for (int x = 0; x < W; x++) {
+            float yy = 150 + j * 22 + sinf(x / 70.0f + t / 1.8f + j * 1.3f) * (14 + j * 4) + sinf(x / 33.0f - t / 1.1f + j) * 5;
+            int v = (int)yy;
+            top[x] = v < 0 ? 0 : (v > H ? H : v);
+        }
+        for (int y = 120; y < H; y++) {
+            u32 *row = back + y * STRIDE;
+            for (int x = 0; x < W; x++)
+                if (y >= top[x]) px_blend(row + x, cr, cg, 255, ca);
+        }
+    }
+}
+
+static void txt(int cx, int cy, int r, int g, int b) {
+    pspDebugScreenSetTextColor(RGB(r, g, b));
+    pspDebugScreenSetXY(cx, cy);
+}
+
+static void draw(float t) {
+    static int bar[16];
+    memcpy(back, bgbuf, sizeof(back));
+    waves(t);
+    rect(0, 0, W, 22, 2, 8, 24, 110);
+    rect(0, 212, W, 60, 2, 8, 24, 150);
+
+    /* visualizador reactivo al volumen del audio */
+    for (int k = 0; k < 16; k++) {
+        int tg = (playing >= 0 && !paused) ? lev[k] : 0;
+        if (tg > bar[k]) bar[k] = tg; else bar[k] = bar[k] * 85 / 100;
+        int hh = bar[k] * 90 / 100;
+        rect(300 + k * 10, 202 - hh, 8, hh + 2, 127, 214, 255, 190);
+        rect(300 + k * 10, 200 - hh, 8, 2, 230, 248, 255, 256);
+    }
+
+    icon(40, 22, 40);
+
+    /* ---- textos ---- */
+    txt(3, 1, 234, 246, 255);
+    pspDebugScreenPrintf("REPRODUCTOR PSP");
+    if (count) { txt(52, 1, 143, 180, 216); pspDebugScreenPrintf("Pista %d/%d", (playing >= 0 ? playing : sel) + 1, count); }
+    txt(6, 8, 234, 246, 255);
+    pspDebugScreenPrintf("Musica");
+
+    if (!count) {
+        txt(6, 14, 234, 246, 255);
+        pspDebugScreenPrintf("No hay canciones.");
+        txt(6, 16, 143, 180, 216);
+        pspDebugScreenPrintf("Copia tus MP3 a la carpeta MUSIC");
+    }
+    for (int d = -2; d <= 4; d++) {
+        int k = sel + d;
+        if (k < 0 || k >= count) continue;
+        int row = 14 + 2 * d;
+        if (d == 0) {
+            rect(34, row * 8 - 4, 266, 16, 127, 214, 255, 70);
+            rect(34, row * 8 - 4, 3, 16, 200, 240, 255, 200);
+            txt(6, row, 255, 255, 255);
+        } else if (d == 1 || d == -1) txt(6, row, 200, 225, 255);
+        else if (d == 2 || d == -2) txt(6, row, 150, 180, 220);
+        else txt(6, row, 110, 140, 190);
+        pspDebugScreenPrintf("%c %-.36s", k == playing ? '*' : ' ', strrchr(paths[k], '/') + 1);
+    }
+
+    /* ---- estado, progreso, ayuda ---- */
+    txt(4, 27, 234, 246, 255);
+    int s = sec;
+    pspDebugScreenPrintf("%s  %d:%02d", playing < 0 ? "Detenido" : (paused ? "Pausa   " : "Sonando "), s / 60, s % 60);
+    txt(52, 27, 143, 180, 216);
+    pspDebugScreenPrintf("Vol %3d%%", vol * 100 / 0x8000);
+    rect(28, 233, 424, 4, 255, 255, 255, 60);
+    rect(28, 233, 424 * prog / 1000, 4, 127, 214, 255, 230);
+    txt(4, 31, 143, 180, 216);
+    pspDebugScreenPrintf("X tocar   O pausa   L/R pista   Izq/Der volumen");
+    txt(4, 33, 110, 140, 190);
+    pspDebugScreenPrintf("%-.60s", msg);
+}
+
+static void ui_next(int d) {
+    if (!count) return;
+    int i = (playing >= 0 ? playing : sel) + d;
+    if (i < 0) i = count - 1;
+    if (i >= count) i = 0;
+    sel = i;
+    req = i;
 }
 
 int main(void) {
     setup_callbacks();
     pspDebugScreenInit();
+    pspDebugScreenSetBase(back);
+    pspDebugScreenEnableBackColor(0);
     int m1 = sceUtilityLoadModule(PSP_MODULE_AV_AVCODEC);
     int m2 = sceUtilityLoadModule(PSP_MODULE_AV_MP3);
     int m3 = sceMp3InitResource();
     snprintf(msg, sizeof(msg), "modulos: %08X %08X %08X", m1, m2, m3);
     sceCtrlSetSamplingCycle(0);
     sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
+    build_bg();
     scan("ms0:/MUSIC");
     scan("ms0:/PSP/MUSIC");
 
+    SceUID th = sceKernelCreateThread("audio", audio_thread, 0x12, 0x10000, PSP_THREAD_ATTR_USER, NULL);
+    if (th >= 0) sceKernelStartThread(th, 0, NULL);
+
     SceCtrlData pad;
     unsigned int old = 0;
-    int frame = 0;
-    draw();
     for (;;) {
         sceCtrlPeekBufferPositive(&pad, 1);
         unsigned int dn = pad.Buttons & ~old;
         old = pad.Buttons;
-        int ch_ui = 0;
-        if ((dn & PSP_CTRL_UP) && sel > 0) { sel--; ch_ui = 1; }
-        if ((dn & PSP_CTRL_DOWN) && sel < count - 1) { sel++; ch_ui = 1; }
-        if ((dn & PSP_CTRL_CROSS) && count) { start(sel); ch_ui = 1; }
-        if ((dn & PSP_CTRL_CIRCLE) && playing >= 0) { paused = !paused; ch_ui = 1; }
-        if (dn & PSP_CTRL_RTRIGGER) { next(1); ch_ui = 1; }
-        if (dn & PSP_CTRL_LTRIGGER) { next(-1); ch_ui = 1; }
-        if ((dn & PSP_CTRL_RIGHT) && vol < 0x8000) { vol += 0x1000; if (vol > 0x8000) vol = 0x8000; ch_ui = 1; }
-        if ((dn & PSP_CTRL_LEFT) && vol > 0) { vol -= 0x1000; if (vol < 0) vol = 0; ch_ui = 1; }
-        pump();
-        if (ch_ui || ++frame % 20 == 0) draw();
+        if ((dn & PSP_CTRL_UP) && sel > 0) sel--;
+        if ((dn & PSP_CTRL_DOWN) && sel < count - 1) sel++;
+        if ((dn & PSP_CTRL_CROSS) && count) req = sel;
+        if ((dn & PSP_CTRL_CIRCLE) && playing >= 0) paused = !paused;
+        if (dn & PSP_CTRL_RTRIGGER) ui_next(1);
+        if (dn & PSP_CTRL_LTRIGGER) ui_next(-1);
+        if ((dn & PSP_CTRL_RIGHT) && vol < 0x8000) { vol += 0x1000; if (vol > 0x8000) vol = 0x8000; }
+        if ((dn & PSP_CTRL_LEFT) && vol > 0) { vol -= 0x1000; if (vol < 0) vol = 0; }
+
+        draw(sceKernelGetSystemTimeLow() / 1000000.0f);
+        sceDisplayWaitVblankStart();
+        memcpy((void *)0x44000000, back, sizeof(back));
+        sceKernelDelayThread(20000);
     }
     return 0;
 }
