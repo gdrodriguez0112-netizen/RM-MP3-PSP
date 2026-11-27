@@ -53,7 +53,8 @@ static void scan(const char *dir) {
 static unsigned char mp3Buf[16 * 1024] __attribute__((aligned(64)));
 static short pcmBuf[16 * (1152 / 2)] __attribute__((aligned(64)));
 static SceUID fd = -1;
-static int h = -1, ch = -1, rate = 44100;
+static int h = -1, rate = 44100;
+static int src_ok = 0, src_rate = 0, src_samples = 0; /* canal de audio reservado una sola vez */
 
 static int fill(void) {
     unsigned char *dst;
@@ -67,7 +68,6 @@ static int fill(void) {
 }
 
 static void stop(void) {
-    if (ch >= 0) { sceAudioSRCChRelease(); ch = -1; }
     if (h >= 0) { sceMp3ReleaseMp3Handle(h); h = -1; }
     if (fd >= 0) { sceIoClose(fd); fd = -1; }
     playing = -1;
@@ -102,8 +102,17 @@ static int start(int i) {
     r = sceMp3Init(h);
     if (r < 0) { stop(); snprintf(msg, sizeof(msg), "ERR iniciar mp3: %08X", r); return -1; }
     rate = sceMp3GetSamplingRate(h);
-    ch = sceAudioSRCChReserve(sceMp3GetMaxOutputSample(h), rate, 2);
-    if (ch < 0) { r = ch; ch = -1; stop(); snprintf(msg, sizeof(msg), "ERR audio %dHz: %08X", rate, r); return -1; }
+    int ms = sceMp3GetMaxOutputSample(h);
+    if (src_ok && (src_rate != rate || src_samples != ms)) {
+        sceAudioSRCChRelease();
+        src_ok = 0;
+        sceKernelDelayThread(50000);
+    }
+    if (!src_ok) {
+        r = sceAudioSRCChReserve(ms, rate, 2);
+        if (r < 0) { stop(); snprintf(msg, sizeof(msg), "ERR audio %dHz: %08X", rate, r); return -1; }
+        src_ok = 1; src_rate = rate; src_samples = ms;
+    }
     playing = i;
     paused = 0;
     snprintf(msg, sizeof(msg), "OK %d Hz", rate);
