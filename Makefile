@@ -1,14 +1,14 @@
-TARGET = M17_Player
+TARGET = Reproductor
 OBJS = main.o
 
-CFLAGS = -O2 -G0 -Wall -I$(shell psp-config --psp-prefix)/include
+CFLAGS = -O2 -G0 -Wall -std=gnu99
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
 ASFLAGS = $(CFLAGS)
 
-LIBS = -lSDL -lavformat -lavcodec -lswscale -lavutil -lz -lm -lpspgu -lpspaudio -lpspctrl
+LIBS = -lpspmp3 -lpspaudio -lpspjpeg -lm
 
 EXTRA_TARGETS = EBOOT.PBP
-PSP_EBOOT_TITLE = Reproductor M17
+PSP_EBOOT_TITLE = Reproductor
 
-PSPSDK=$(shell psp-config --pspsdk-path)
+PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
