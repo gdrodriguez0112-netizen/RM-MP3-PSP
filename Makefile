@@ -1,12 +1,10 @@
 TARGET = M17_Player
 OBJS = main.o
 
-INCDIR = 
-CFLAGS = -O2 -G0 -Wall
+CFLAGS = -O2 -G0 -Wall -I$(shell psp-config --psp-prefix)/include
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
 ASFLAGS = $(CFLAGS)
 
-LIBDIR =
 LIBS = -lSDL -lavformat -lavcodec -lswscale -lavutil -lz -lm -lpspgu -lpspaudio -lpspctrl
 
 EXTRA_TARGETS = EBOOT.PBP
