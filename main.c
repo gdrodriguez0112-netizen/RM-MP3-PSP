@@ -425,7 +425,7 @@ static void play_video(int vi) {
                 got = sz;
             }
             if (got && !ended) {
-                int r = sceJpegDecodeMJpeg(jbuf, got, vrgba, 0);
+                int r = sceJpegDecodeMJpeg(jbuf, got, (u8 *)vrgba, 0);
                 if (r > 0) {
                     int sw = (r >> 16) & 0xFFFF, sh = r & 0xFFFF;
                     int w = sw > 480 ? 480 : sw, hh = sh > 272 ? 272 : sh;
